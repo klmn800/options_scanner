@@ -68,7 +68,7 @@ wscript scheduled_tasks\start_main_simple.vbs   # headless
 | 3.2 Evening Option Pipeline (EOD OI + volume, full universe) | yes | yes |
 | 4.1 Daily Backup, 4.2 Autofix Review | yes | yes |
 | 5.1 Weekly Backup, 5.4 Sector Archive (Fridays) | yes | yes |
-| 5.2 FM Baseline, 5.3 Earnings Refresh (Fridays) | yes | - |
+| 5.2 FM Baseline, 5.3 Earnings Refresh (Fridays) | yes | - (the Earnings Module task does it, see below) |
 | 6.1 Performance Collection | yes | yes |
 | 6.2 Symbol Health Check | yes | - |
 
@@ -77,6 +77,11 @@ SPY/QQQ/VIX market snapshot (the only `market_daily_summary` writer left in Simp
 
 Failed cycles keep the 60s break so a fast-failing outage cannot loop tightly. The existing 10-minute
 connectivity tolerance before Autofix escalation is unchanged.
+
+**Earnings run on their own task (since 2026-11, PRD 0015).** Skipping 1.2 and 5.3 also stopped the earnings
+calendar refresh and the Earnings Researcher's weekday sessions (the calendar was frozen from 10-19 until the module's first run). The
+`\!Earnings Module` task (weekdays 06:00, `scheduled_tasks/start_earnings_module.vbs`) now does the calendar refresh,
+the lite date check and the researcher launch in either mode. See `strategies/earnings_intel/README.md`.
 
 The skip list is fixed in code: `tools/simple_mode.py` (`SIMPLE_MODE_SKIPS`). Each skipped step logs one
 `Skipped (simple mode): <step>` line.

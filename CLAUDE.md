@@ -31,7 +31,8 @@ This repo is **PUBLIC** at `github.com/klmn800/options_scanner` (read-only showc
 (`main.py --simple-mode`, PRD 0014, `docs/simple_mode/README.md`). Flow Monitor collects `flow_options_scans`
 all day; the evening Option Pipeline, backups, Friday sector archive, Autofix and performance collection still run.
 Analysis, alerts, watchlist, news, email/X posting, morning OP, Earnings Intel, the Trading Advisor launch and
-**all query-DB syncs are off**.
+**all query-DB syncs are off**. Earnings calendar refresh and the Earnings Researcher launch run on their own
+task in either mode (`\!Earnings Module`, PRD 0015, below).
 
 **Why:** Ben no longer uses the scanner day to day. Its lasting value is the intraday option snapshots, which no
 affordable historical source provides. Simple Mode keeps collecting them unattended with fewer moving parts
@@ -100,6 +101,11 @@ python main.py --database-backup    # Database backup phase
 python main.py --simulate-time 06:35  # Pretend it's 6:35 AM (auto-expires 4h)
 python main.py --simple-mode        # Collection-only daily cycle (PRD 0014, docs/simple_mode/README.md)
 wscript scheduled_tasks\start_main_simple.vbs  # Same, headless (Task Scheduler / Autofix restart)
+
+# Earnings Module (PRD 0015) - own task \!Earnings Module, weekdays 06:00, either mode
+python strategies/earnings_intel/earnings_module.py            # full refresh if >6d old, lite refresh, researcher spawn
+python strategies/earnings_intel/earnings_module.py --dry-run  # plan only, writes nothing
+wscript scheduled_tasks\start_earnings_module.vbs              # headless, as scheduled
 
 # Simple Mode tray heartbeat (starts at sign-in via Startup-folder shortcut)
 pythonw tools/simple_mode_tray.py           # Tray icon + health window
