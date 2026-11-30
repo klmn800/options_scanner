@@ -255,6 +255,70 @@ def coffee_break(duration=60, message="Taking a coffee break", context='default'
     if remaining > 0 and not shutdown_event.is_set():
         time.sleep(remaining)
 
+# Network outages during market hours (PRD-less fix, batch autofix 2026-11-30).
+# Local DNS/ISP drops recur (2026-10-06, 10-13, 11-02, 11-30), sometimes past 10 min.
+# Exiting for autofix never helped: the fix session needs the network too, and on
+# 11-02 nothing restarted for the rest of the day. So FM waits outages out, probing
+# Tradier, and reports a long one through the batch queue instead of exiting.
+CONNECTIVITY_PROBE_SECONDS = 30   # gap between probes; also the minimum gap between failed cycles
+CONNECTIVITY_ALERT_SECONDS = 600  # outage length that gets queued for end-of-day review
+
+
+def wait_for_connectivity(api_client, collector, outage_start, alert_context, alert_sent):
+    """Wait out a network outage by probing Tradier until it answers
+
+    Stops early when the market closes (the caller's loop then runs or skips the
+    closing scan) or on shutdown. Queues one non-critical autofix error per outage
+    once it passes CONNECTIVITY_ALERT_SECONDS, so long outages are reported without
+    exiting main.py.
+
+    Args:
+        api_client: TradierAPI instance (None falls back to a plain 60s break)
+        collector: FMCollector, for is_market_open()
+        outage_start: time.time() of the first failed cycle in this outage
+        alert_context: dict for the queued error's context
+        alert_sent: True if this outage was already queued
+
+    Returns:
+        tuple: (recovered, alert_sent)
+    """
+    if api_client is None:
+        coffee_break(60, context='default')
+        return False, alert_sent
+
+    last_status_log = time.time()
+    while not shutdown_event.is_set():
+        # Sleep first so a probe that passes while chain requests still fail
+        # can't turn failed cycles back into a tight loop
+        for _ in range(CONNECTIVITY_PROBE_SECONDS // 5):
+            if shutdown_event.is_set():
+                return False, alert_sent
+            time.sleep(5)
+
+        outage_seconds = time.time() - outage_start
+        if not alert_sent and outage_seconds >= CONNECTIVITY_ALERT_SECONDS:
+            from tools.autofix import queue_error
+            context = dict(alert_context)
+            context['connectivity_outage_seconds'] = round(outage_seconds, 1)
+            queue_error(error_type='fm_connectivity_outage', context=context, severity='ERROR')
+            alert_sent = True
+
+        if api_client.test_connection(max_attempts=1):
+            logging.warning("Connectivity restored after {:.0f}s outage - resuming collection".format(outage_seconds))
+            return True, alert_sent
+
+        if not collector.is_market_open():
+            logging.warning("Market closed during network outage ({:.0f}s so far) - ending wait".format(outage_seconds))
+            return False, alert_sent
+
+        if time.time() - last_status_log >= 300:
+            logging.warning("Network outage continuing: {:.0f}s, probing Tradier every {}s".format(
+                outage_seconds, CONNECTIVITY_PROBE_SECONDS))
+            last_status_log = time.time()
+
+    return False, alert_sent
+
+
 def is_pre_market_window():
     """Check if we're in pre-market task window (9:15-9:25 AM)"""
     now = now_eastern()
@@ -1493,9 +1557,9 @@ def run_market_hours(early_start=False):
     closing_scan_done = False
     pre_open_scan_done = False
     last_cycle_start_time = None
-    consecutive_collection_failures = 0  # Tolerate transient network blips before escalating
-    connectivity_outage_start = None  # time.time() of the first failed cycle in the current streak
-    CONNECTIVITY_ESCALATE_SECONDS = 600  # same window create_with_network_wait gives startup
+    consecutive_collection_failures = 0  # Network-failed cycles in the current outage
+    connectivity_outage_start = None  # time.time() of the first failed cycle in the current outage
+    connectivity_alert_sent = False  # current outage already queued for batch review
 
     # Market hours monitoring loop
     while not shutdown_event.is_set():
@@ -1546,6 +1610,8 @@ def run_market_hours(early_start=False):
         earnings_signal_elapsed = 0
         trade_ingest_elapsed = 0
         scan_timestamp = None  # Initialize to track success
+        network_failure = False  # Collection failed on network errors: wait it out below
+        conn_errors = 0
         alerts_stored = 0  # Tracks alerts written this cycle (for performance DB)
         cycle_news_stats = None  # Per-cycle news enrichment results
 
@@ -1561,6 +1627,7 @@ def run_market_hours(early_start=False):
             if scan_timestamp:
                 consecutive_collection_failures = 0
                 connectivity_outage_start = None
+                connectivity_alert_sent = False
                 api_elapsed = collection_elapsed - storage_elapsed
                 beautiful_log("Collection complete ({:.1f}s — API: {:.1f}s + DB Write: {:.1f}s)".format(
                     collection_elapsed, api_elapsed, storage_elapsed), 'success')
@@ -1775,23 +1842,24 @@ def run_market_hours(early_start=False):
 
             else:
                 logging.warning("⚠️ Collection failed - skipping analysis")
-                # Connectivity outages (2026-10-06: intermittent ISP/DNS drops of 1-11 min)
-                # fail a whole cycle. If this cycle's requests hit network-class errors
-                # (DNS, refused, timeout), skip and retry next cycle; escalate only once the
-                # outage has lasted CONNECTIVITY_ESCALATE_SECONDS. A failed cycle takes ~80s,
-                # so a cycle-count limit (was 3) gave up after ~4 min. Escalating sooner only
-                # exits main.py and restarts into the same outage. Any other failure
-                # escalates immediately.
+                # Connectivity outages (local ISP/DNS drops of 1-18 min, 2026-10 to 11) fail
+                # a whole cycle. If this cycle's requests hit network-class errors (DNS,
+                # refused, timeout), wait the outage out: wait_for_connectivity() below
+                # probes Tradier and the next cycle starts as soon as it answers. There is
+                # no escalation for network failures: exiting main.py cannot fix the
+                # network, and the autofix session that should restart it needs the
+                # network too (11-02: nothing restarted for the rest of the day). Long
+                # outages are queued as 'fm_connectivity_outage' for batch review.
+                # Any other failure escalates immediately.
                 conn_errors = getattr(api_client, 'connection_errors', 0) - conn_errors_before
-                outage_seconds = 0
                 if conn_errors > 0:
+                    network_failure = True
                     consecutive_collection_failures += 1
                     if connectivity_outage_start is None:
                         connectivity_outage_start = cycle_start
                     outage_seconds = time.time() - connectivity_outage_start
-                if conn_errors > 0 and outage_seconds < CONNECTIVITY_ESCALATE_SECONDS:
-                    logging.warning("Collection failed on {} network errors (connectivity failure #{}, outage {:.0f}s of {}s allowed) - retrying next cycle".format(
-                        conn_errors, consecutive_collection_failures, outage_seconds, CONNECTIVITY_ESCALATE_SECONDS))
+                    logging.warning("Collection failed on {} network errors (connectivity failure #{}, outage {:.0f}s) - waiting for Tradier".format(
+                        conn_errors, consecutive_collection_failures, outage_seconds))
                 else:
                     # AUTOFIX INTEGRATION: Collection returned False/None (persistent)
                     from tools.autofix import handle_error
@@ -1808,8 +1876,6 @@ def run_market_hours(early_start=False):
                             'cycle_type': 'real_time_monitoring',
                             'location': 'orchestrator',
                             'network_errors_this_cycle': conn_errors,
-                            'consecutive_connectivity_failures': consecutive_collection_failures,
-                            'connectivity_outage_seconds': round(outage_seconds, 1),
                             'main_py_pid': os.getppid()
                         },
                         severity='CRITICAL'
@@ -1860,7 +1926,8 @@ def run_market_hours(early_start=False):
                 'sync': sync_elapsed,
                 'sync_rows': sync_rows,
                 'cycle': elapsed,
-                'scan_ok': scan_timestamp is not None,
+                # run_once() returns False on failure, not None (was counted as success)
+                'scan_ok': bool(scan_timestamp),
                 'scan_timestamp': scan_timestamp or '',
                 'contracts_collected': getattr(collector, 'last_contracts_collected', 0),
                 'alerts_generated': alerts_stored,
@@ -1883,7 +1950,9 @@ def run_market_hours(early_start=False):
         }
 
         # Update health status with performance data
-        cycle_success = scan_timestamp is not None
+        # bool(), not "is not None": run_once() returns False on failure, which made
+        # failed cycles look successful (health, session stats, Simple Mode break skip)
+        cycle_success = bool(scan_timestamp)
         if cycle_success:
             health_reporter.update_health_status("Market Cycle", "success", performance_data=performance_data)
         else:
@@ -1978,6 +2047,21 @@ def run_market_hours(early_start=False):
             elif not check_task_disabled('FM Cycle Break'):
                 # Already past 9:30 — short coffee break
                 coffee_break(60, context='default')
+        elif network_failure:
+            # Probe until Tradier answers, then start the next cycle without a break
+            connectivity_alert_context = {
+                'symbols_attempted': len(symbols),
+                'cycle_number': cycle,
+                'trade_date': now_eastern().strftime('%Y-%m-%d'),
+                'market_phase': 'market_hours',
+                'network_errors_last_cycle': conn_errors,
+                'consecutive_connectivity_failures': consecutive_collection_failures,
+                'main_py_pid': os.getppid(),
+                'note': 'FM kept running and waited the outage out (no exit). Data gap = outage length.'
+            }
+            _, connectivity_alert_sent = wait_for_connectivity(
+                api_client, collector, connectivity_outage_start,
+                connectivity_alert_context, connectivity_alert_sent)
         elif cycle_success and check_task_disabled('FM Cycle Break'):
             # Simple Mode: next cycle starts immediately. Failed cycles still get the
             # 60s break below so a fast-failing outage can't spin in a tight loop.

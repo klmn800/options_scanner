@@ -75,8 +75,16 @@ wscript scheduled_tasks\start_main_simple.vbs   # headless
 Each FM cycle in Simple Mode still records session stats, the health report, the diagnostic log and the one-call
 SPY/QQQ/VIX market snapshot (the only `market_daily_summary` writer left in Simple Mode).
 
-Failed cycles keep the 60s break so a fast-failing outage cannot loop tightly. The existing 10-minute
-connectivity tolerance before Autofix escalation is unchanged.
+Failed cycles keep the 60s break so a fast-failing failure cannot loop tightly. (Until 2026-11-30 this
+didn't work: `run_once()` returns `False` on failure and the loop tested `is not None`, so failed cycles counted
+as successes and retried every ~14s.)
+
+**Network outages (both modes, since 2026-11-30).** A cycle that fails on network errors (DNS, refused, timeout)
+does not exit main.py any more. FM probes Tradier every 30s (`wait_for_connectivity` in `fm_main.py`) and starts
+the next cycle as soon as it answers, or stops waiting at market close. An outage past 10 minutes is queued as
+`fm_connectivity_outage` (severity ERROR) for the evening Autofix review. The old 10-minute escalation exited
+main.py into a fix session that also needed the network: on 2026-11-02 nothing restarted for the rest of the day.
+Non-network collection failures still escalate immediately (`fm_collection_failed`, CRITICAL).
 
 **Earnings run on their own task (since 2026-11, PRD 0015).** Skipping 1.2 and 5.3 also stopped the earnings
 calendar refresh and the Earnings Researcher's weekday sessions (the calendar was frozen from 10-19 until the module's first run). The
