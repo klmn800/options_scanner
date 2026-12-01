@@ -36,6 +36,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Any, Optional
 from tools.log_utils import beautiful_log
 
+# Mid-cycle network retry (see _collect_options_data). The wait is capped so a long
+# outage can't stall the cycle: past the cap the scan is stored without those symbols
+# and the next cycle's quotes fetch fails, handing over to fm_main's outage wait.
+NETWORK_RETRY_MAX_WAIT_SECONDS = 600
+NETWORK_RETRY_PROBE_SECONDS = 30
+
 
 # Constants for MAG7 test mode and flow optimization
 MAG7_SYMBOLS = ['AAPL', 'AMZN', 'GOOGL', 'META', 'MSFT', 'NVDA', 'TSLA', 'SPY', 'QQQ']
@@ -209,7 +215,29 @@ class FMCollector:
         """Collect underlying prices and options data for symbols"""
         try:
             # Collect underlying prices first - one quote per symbol
+            conn_errors_before = getattr(self.tradier_client, 'connection_errors', 0)
             quotes_data = self._collect_quotes_batch(symbols)
+
+            # A network drop during the quotes fetch leaves symbols without a price, and
+            # unpriced symbols are skipped (12-01 14:06: 267 of 392 missing, scan stored
+            # 125 symbols). Re-fetch the missing quotes once Tradier answers. Only for a
+            # partial fetch: when every quote fails the cycle fails and fm_main's outage
+            # wait takes over, as before.
+            quote_errors = getattr(self.tradier_client, 'connection_errors', 0) - conn_errors_before
+            if quote_errors > 0 and quotes_data and not shutdown_event.is_set():
+                unpriced = [s for s in symbols if not ((quotes_data.get(s) or {}).get('last') or 0) > 0]
+                if unpriced:
+                    logging.warning("{} network errors fetching quotes, {} symbols unpriced - waiting for Tradier to retry them".format(
+                        quote_errors, len(unpriced)))
+                    if self._wait_for_tradier(NETWORK_RETRY_MAX_WAIT_SECONDS):
+                        retried = self._collect_quotes_batch(unpriced) or {}
+                        quotes_data.update(retried)
+                        logging.warning("Quote retry priced {} of {} symbols".format(
+                            sum(1 for s in unpriced if ((retried.get(s) or {}).get('last') or 0) > 0), len(unpriced)))
+                    else:
+                        logging.warning("Tradier still unreachable after {}s - continuing without {} quotes".format(
+                            NETWORK_RETRY_MAX_WAIT_SECONDS, len(unpriced)))
+
             if not quotes_data:
                 logging.warning("No quotes data collected - options collection may have incomplete underlying prices")
 
@@ -288,6 +316,7 @@ class FMCollector:
         total_contracts = 0
         successful_symbols = 0
         self.last_error_details = []  # Reset per-cycle error details
+        self.last_network_retry = None  # {'attempted', 'recovered'} when a network retry ran
 
         # DIAGNOSTIC: Check for duplicate symbols in input list
         unique_symbols = len(set(symbols))
@@ -310,91 +339,37 @@ class FMCollector:
         symbols_with_options = set()  # Track which symbols returned options data
 
         try:
-            # Process symbols individually or in parallel based on count
-            if len(symbols) > 20:
-                # Parallel processing for large symbol sets
-                with ThreadPoolExecutor(max_workers=2) as executor:
-                    future_to_symbol = {
-                        executor.submit(self._collect_single_symbol_options, symbol, quotes_lookup, scan_timestamp): symbol
-                        for symbol in symbols
-                    }
-                    
-                    all_options_data = []
-                    for future in as_completed(future_to_symbol):
-                        symbol = future_to_symbol[future]
-                        
-                        if shutdown_event.is_set():
-                            logging.info("Shutdown requested during options collection")
-                            break
-                        
-                        try:
-                            options_data = future.result()
-                            if options_data:
-                                all_options_data.extend(options_data)
-                                total_contracts += len(options_data)
-                                successful_symbols += 1
-                                symbols_with_options.add(symbol)
-                                logging.info("Option chains collected for {} - {} contracts".format(symbol, len(options_data)))
-                            else:
-                                logging.info("Option chains collected for {} - no data".format(symbol))
-                        except Exception as e:
-                            error_type = type(e).__name__
-                            logging.error("Failed to collect options for {}: {} - {}".format(symbol, error_type, str(e)))
-                            # Enhanced console error visibility + structured capture
-                            error_str = str(e).lower()
-                            if "timeout" in error_str:
-                                logging.warning("{} - TIMEOUT ERROR".format(symbol))
-                                err_category = 'timeout'
-                            elif "429" in str(e) or "rate limit" in error_str:
-                                logging.warning("{} - RATE LIMIT HIT".format(symbol))
-                                err_category = 'rate_limit'
-                            elif "connection" in error_str:
-                                logging.warning("{} - CONNECTION ERROR".format(symbol))
-                                err_category = 'connection'
-                            else:
-                                logging.warning("{} - ERROR: {} - {}".format(symbol, error_type, str(e)[:50]))
-                                err_category = 'other'
-                            self.last_error_details.append({
-                                'symbol': symbol, 'type': err_category, 'message': str(e)[:200]
-                            })
-            else:
-                # Sequential processing for small symbol sets
-                all_options_data = []
-                for symbol in symbols:
-                    if shutdown_event.is_set():
-                        logging.info("Shutdown requested during options collection")
-                        break
+            conn_errors_before = getattr(self.tradier_client, 'connection_errors', 0)
+            pass_result = self._run_collection_pass(symbols, quotes_lookup, scan_timestamp)
+            all_options_data, total_contracts, successful_symbols, symbols_with_options = pass_result
 
-                    try:
-                        options_data = self._collect_single_symbol_options(symbol, quotes_lookup, scan_timestamp)
-                        if options_data:
-                            all_options_data.extend(options_data)
-                            total_contracts += len(options_data)
-                            successful_symbols += 1
-                            symbols_with_options.add(symbol)
-                            logging.info("Option chains collected for {} - {} contracts".format(symbol, len(options_data)))
-                        else:
-                            logging.info("Option chains collected for {} - no data".format(symbol))
-                    except Exception as e:
-                        error_type = type(e).__name__
-                        logging.error("Failed to collect options for {}: {} - {}".format(symbol, error_type, str(e)))
-                        # Enhanced console error visibility + structured capture
-                        error_str = str(e).lower()
-                        if "timeout" in error_str:
-                            logging.warning("{} - TIMEOUT ERROR".format(symbol))
-                            err_category = 'timeout'
-                        elif "429" in str(e) or "rate limit" in error_str:
-                            logging.warning("{} - RATE LIMIT HIT".format(symbol))
-                            err_category = 'rate_limit'
-                        elif "connection" in error_str:
-                            logging.warning("{} - CONNECTION ERROR".format(symbol))
-                            err_category = 'connection'
-                        else:
-                            logging.warning("{} - ERROR: {} - {}".format(symbol, error_type, str(e)[:50]))
-                            err_category = 'other'
-                        self.last_error_details.append({
-                            'symbol': symbol, 'type': err_category, 'message': str(e)[:200]
-                        })
+            # Mid-cycle network drop recovery (batch autofix 2026-12-01). An outage that
+            # starts after the quotes fetch fails every symbol attempted during it, but
+            # the cycle still "succeeds" with the rest: on 12-01 single scans stored only
+            # 218/388 and 255/388 symbols. If this pass hit network errors, wait for
+            # Tradier and collect the priced symbols that came back empty once more,
+            # under the same scan_timestamp, before the single store below.
+            conn_errors = getattr(self.tradier_client, 'connection_errors', 0) - conn_errors_before
+            retry_symbols = [s for s in symbols
+                             if (quotes_lookup.get(s) or 0) > 0 and s not in symbols_with_options]
+            if conn_errors > 0 and retry_symbols and not shutdown_event.is_set():
+                logging.warning("{} network errors this pass, {} priced symbols returned nothing - waiting for Tradier to retry them".format(
+                    conn_errors, len(retry_symbols)))
+                if self._wait_for_tradier(NETWORK_RETRY_MAX_WAIT_SECONDS):
+                    retry_start = time.time()
+                    r_data, r_contracts, r_ok, r_with = self._run_collection_pass(
+                        retry_symbols, quotes_lookup, scan_timestamp)
+                    all_options_data.extend(r_data)
+                    total_contracts += r_contracts
+                    successful_symbols += r_ok
+                    symbols_with_options |= r_with
+                    self.last_network_retry = {'attempted': len(retry_symbols), 'recovered': r_ok}
+                    logging.warning("Network retry recovered {} of {} symbols ({:,} contracts) in {:.0f}s".format(
+                        r_ok, len(retry_symbols), r_contracts, time.time() - retry_start))
+                else:
+                    self.last_network_retry = {'attempted': len(retry_symbols), 'recovered': 0}
+                    logging.warning("Tradier still unreachable after {}s - storing this scan without {} symbols".format(
+                        NETWORK_RETRY_MAX_WAIT_SECONDS, len(retry_symbols)))
 
             # Identify symbols that had quotes but failed options collection
             self.last_failed_options_symbols = sorted(set(quotes_lookup.keys()) - symbols_with_options)
@@ -458,6 +433,124 @@ class FMCollector:
             return False
     
            
+    def _run_collection_pass(self, symbols, quotes_lookup, scan_timestamp):
+        """Collect option chains for a list of symbols (one pass, no storage)
+
+        Returns:
+            tuple: (all_options_data, total_contracts, successful_symbols, symbols_with_options)
+        """
+        all_options_data = []
+        total_contracts = 0
+        successful_symbols = 0
+        symbols_with_options = set()
+
+        # Process symbols individually or in parallel based on count
+        if len(symbols) > 20:
+            # Parallel processing for large symbol sets
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                future_to_symbol = {
+                    executor.submit(self._collect_single_symbol_options, symbol, quotes_lookup, scan_timestamp): symbol
+                    for symbol in symbols
+                }
+                
+                all_options_data = []
+                for future in as_completed(future_to_symbol):
+                    symbol = future_to_symbol[future]
+                    
+                    if shutdown_event.is_set():
+                        logging.info("Shutdown requested during options collection")
+                        break
+                    
+                    try:
+                        options_data = future.result()
+                        if options_data:
+                            all_options_data.extend(options_data)
+                            total_contracts += len(options_data)
+                            successful_symbols += 1
+                            symbols_with_options.add(symbol)
+                            logging.info("Option chains collected for {} - {} contracts".format(symbol, len(options_data)))
+                        else:
+                            logging.info("Option chains collected for {} - no data".format(symbol))
+                    except Exception as e:
+                        error_type = type(e).__name__
+                        logging.error("Failed to collect options for {}: {} - {}".format(symbol, error_type, str(e)))
+                        # Enhanced console error visibility + structured capture
+                        error_str = str(e).lower()
+                        if "timeout" in error_str:
+                            logging.warning("{} - TIMEOUT ERROR".format(symbol))
+                            err_category = 'timeout'
+                        elif "429" in str(e) or "rate limit" in error_str:
+                            logging.warning("{} - RATE LIMIT HIT".format(symbol))
+                            err_category = 'rate_limit'
+                        elif "connection" in error_str:
+                            logging.warning("{} - CONNECTION ERROR".format(symbol))
+                            err_category = 'connection'
+                        else:
+                            logging.warning("{} - ERROR: {} - {}".format(symbol, error_type, str(e)[:50]))
+                            err_category = 'other'
+                        self.last_error_details.append({
+                            'symbol': symbol, 'type': err_category, 'message': str(e)[:200]
+                        })
+        else:
+            # Sequential processing for small symbol sets
+            all_options_data = []
+            for symbol in symbols:
+                if shutdown_event.is_set():
+                    logging.info("Shutdown requested during options collection")
+                    break
+
+                try:
+                    options_data = self._collect_single_symbol_options(symbol, quotes_lookup, scan_timestamp)
+                    if options_data:
+                        all_options_data.extend(options_data)
+                        total_contracts += len(options_data)
+                        successful_symbols += 1
+                        symbols_with_options.add(symbol)
+                        logging.info("Option chains collected for {} - {} contracts".format(symbol, len(options_data)))
+                    else:
+                        logging.info("Option chains collected for {} - no data".format(symbol))
+                except Exception as e:
+                    error_type = type(e).__name__
+                    logging.error("Failed to collect options for {}: {} - {}".format(symbol, error_type, str(e)))
+                    # Enhanced console error visibility + structured capture
+                    error_str = str(e).lower()
+                    if "timeout" in error_str:
+                        logging.warning("{} - TIMEOUT ERROR".format(symbol))
+                        err_category = 'timeout'
+                    elif "429" in str(e) or "rate limit" in error_str:
+                        logging.warning("{} - RATE LIMIT HIT".format(symbol))
+                        err_category = 'rate_limit'
+                    elif "connection" in error_str:
+                        logging.warning("{} - CONNECTION ERROR".format(symbol))
+                        err_category = 'connection'
+                    else:
+                        logging.warning("{} - ERROR: {} - {}".format(symbol, error_type, str(e)[:50]))
+                        err_category = 'other'
+                    self.last_error_details.append({
+                        'symbol': symbol, 'type': err_category, 'message': str(e)[:200]
+                    })
+
+        return all_options_data, total_contracts, successful_symbols, symbols_with_options
+
+    def _wait_for_tradier(self, max_wait_seconds):
+        """Probe Tradier every NETWORK_RETRY_PROBE_SECONDS until it answers
+
+        Returns:
+            bool: True once Tradier answers, False on timeout or shutdown
+        """
+        deadline = time.time() + max_wait_seconds
+        while time.time() < deadline:
+            if shutdown_event.is_set():
+                return False
+            if self.tradier_client.test_connection(max_attempts=1):
+                return True
+            # Interruptible sleep until the next probe
+            for _ in range(NETWORK_RETRY_PROBE_SECONDS // 5):
+                if shutdown_event.is_set() or time.time() >= deadline:
+                    break
+                time.sleep(5)
+        return False
+
     def _collect_single_symbol_options(self, symbol, quotes_lookup, scan_timestamp):
         """Collect options data for a single symbol with flow optimization"""
         try:

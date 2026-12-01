@@ -86,6 +86,16 @@ the next cycle as soon as it answers, or stops waiting at market close. An outag
 main.py into a fix session that also needed the network: on 2026-11-02 nothing restarted for the rest of the day.
 Non-network collection failures still escalate immediately (`fm_collection_failed`, CRITICAL).
 
+**Mid-cycle network drops (since 2026-12-01).** A drop that starts after the cycle's quotes fetch used to fail
+only the symbols attempted during it, and the cycle stored the rest as a normal scan (12-01: scans of 218/388 and
+255/388 symbols). Now, if a collection pass hit network errors, the collector probes Tradier every 30s for up to
+10 minutes and collects the priced symbols that came back empty once more, under the same `scan_timestamp`, before
+storing (`_wait_for_tradier` / `_run_collection_pass` in `fm_collector.py`). A drop during the quotes fetch is
+handled the same way: missing quotes are re-fetched before the options pass (12-01 14:06: 267 of 392 unpriced, scan
+stored 125 symbols). Look for `Network retry recovered N of M symbols` / `Quote retry priced N of M symbols` in
+the log. If Tradier stays down past 10 minutes, the scan is stored without them and the next cycle hands over to
+the outage wait above. A scan's rows can therefore span up to ~10 minutes more than usual under one `scan_timestamp`.
+
 **Earnings run on their own task (since 2026-11, PRD 0015).** Skipping 1.2 and 5.3 also stopped the earnings
 calendar refresh and the Earnings Researcher's weekday sessions (the calendar was frozen from 10-19 until the module's first run). The
 `\!Earnings Module` task (weekdays 06:00, `scheduled_tasks/start_earnings_module.vbs`) now does the calendar refresh,
